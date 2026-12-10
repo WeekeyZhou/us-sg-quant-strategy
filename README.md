@@ -61,11 +61,13 @@ data/raw/sti_daily.csv ─┴─> 03 Singapore GARCH ─────────
 | `pipeline/3_results/07_final_strategy.ipynb` | Historical backtest of the final strategy, diversification, bootstrap | `results/tables/final_*.csv`, `results/figures/final_*.png` |
 | `pipeline/3_results/08_final_strategy_live.ipynb` | October live-simulation ledger | `final_live_*.csv` |
 | `pipeline/2_signals/09_cpi_overlay.ipynb` | CPI overlay rule (loaded by 07 and 08), with / without comparison, and two optional evidence cells (how the switch and the hedge settings were set; off by default) | `v2_cpi_overlay_weights_history.csv`, `cpi_overlay_*.csv` |
+| `cost_config.py` | All trading-cost and execution assumptions (broker fees, slippage scenarios, rebalance band, lots, account size) | Imported by `portfolio_accounting.py` |
 | `portfolio_accounting.py` | Bookkeeping for the two independent accounts: trades, cash, fees, FX; plus an optional "rebalance back at the closing price on specified dates only" (used for the CPI hedge exit) | Imported by 07, 08, 09 |
 | `data/raw/cpi_yoy.csv` | Forecast and actual CPI year-over-year (maintained by hand; add one row after each release) | 09 |
 | `run_all.py` / `run_all.bat` / `run_all.command` | One-click run and report generation | `results/Report.html` |
 | `tests/test_accounting.py` | Regression tests for the accounting rules | — |
 | `tests/test_cpi_overlay.py` | Tests for the CPI overlay and the close-price exit | — |
+| `tests/test_costs.py` | Tests for the broker cost model, rebalance band, board lots and zero-volume rule | — |
 
 **Numbers to quote:** for the final strategy's historical performance use `results/tables/final_metrics.csv` (also shown in `Report.html`), the row named `Final V2 + CPI overlay + Singapore (90/10 start; ±1pt threshold)` (the row `V2 + Singapore ..., no CPI overlay` is the same strategy without the overlay, for comparison), and state IS / OOS / OOS ex-2020. The tables from 02, 03, 05 and 06 are research diagnostics; their calendars and cost conventions may differ, so do not mix them with the final table. For October live results use `final_live_summary.csv`; it is a separate account and must not be chained onto the historical equity curve.
 
@@ -91,21 +93,50 @@ The strategy and its parameters were fixed using results up to and including 202
 4. Singapore holdings, cash and fees are booked in SGD; for valuation they are converted to USD at that day's closing exchange rate.
 5. The historical account (07) runs continuously from 2012-08-01; IS and OOS are two segments of the same account and nothing is reset on 2020-01-01. The October live simulation (08) opens a fresh account with USD 100,000.
 
-**Transaction costs** (one-way, 1 bp = 0.01%)
+**Transaction costs and execution** (`cost_config.py`, 1 bp = 0.01%)
+
+All cost and execution assumptions live in `cost_config.py`; edit that file when your broker's fee schedule is known. Each order costs:
+
+`broker commission + regulatory / exchange fees (+ 9% GST in Singapore) + slippage (bps of order value)`
+
+| Item | Current placeholder | Source |
+|---|---|---|
+| US commission | USD 0.005 per share, min USD 1 per order, max 1% of order value (IBKR Pro Fixed style) | interactivebrokers.com.sg, checked 2026-12 |
+| US SEC Section 31 fee | USD 20.60 per USD 1 million sold | SEC fee rate advisory 2026-2 |
+| SG commission | 0.12% of value, no minimum (DBS online) | dbs.com.sg, checked 2026-12 |
+| SG clearing + trading fee | 0.0325% + 0.0075%, GST 9% on commission and fees | dbs.com.sg |
+| SG board lot | 100 units | SGX |
+| Slippage | the original one-way table below, by scenario | project estimate |
+
+Original one-way table (still used as the slippage estimate, and as the whole cost in the `legacy` scenario):
 
 | SPY | QQQ | TQQQ | BSV | UVXY | TECL | SPXL | SQQQ | TECS | ES3 | A35 |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 0.5 | 1.5 | 1 | 1 | 6 | 35 | 16 | 3 | 15 | 10 | 10 |
 
-Fees are computed exactly on the traded amount (`00_engine.rebalance_exact`). All prices are dividend- and split-adjusted, and fractional shares are allowed. Turnover counts both buys and sells and is not divided by 2.
+Scenarios (choose with the environment variable `COST_SCENARIO`; default `base`). Broker fees are the same in every scenario; only the uncertain parts change.
+
+| Scenario | Slippage | FX conversion | Execution |
+|---|---|---|---|
+| `legacy` | original table | 0 bp | the original model: fractional shares, exact target every day |
+| `optimistic` | 0.5 x table (A35 10 bp) | 5 bp | 2-point rebalance band, SG board lots, no SG trade on zero-volume days |
+| `base` | 1.0 x table (A35 20 bp) | 10 bp | same as optimistic |
+| `conservative` | 1.5 x table + 5 bp (A35 35 bp) | 25 bp | same as optimistic |
+
+- **Rebalance band:** a ticker trades only when its weight is more than 2 percentage points away from target (a full exit always trades). This removes the tiny daily drift trades.
+- **Account size matters:** minimum commissions and board lots depend on money, so the historical account (07, 09) starts with USD 100,000 (`CAPITAL_USD`), not 1.0.
+- **Known approximations:** historical US prices are split-adjusted (UVXY in 2012 shows billions of dollars per share), so US share counts are not rounded and per-share commission uses a typical price of USD 50. US volumes are not used for the zero-volume rule because old volumes are distorted by reverse splits. ES3 and A35 had no splits, so Singapore lots use the real quoted open.
+- `results/tables/final_cost_scenarios.csv` shows the final strategy under all four scenarios. `final_metrics.csv` uses the active scenario. The research notebooks 02, 05, 06 and 03 still use the flat one-way table for their own diagnostics.
+
+All prices are dividend- and split-adjusted. Turnover counts both buys and sells and is not divided by 2.
 
 ## 5. Limitations
 
-- This is a simulation on daily prices, not real broker execution. Intraday FX conversion, settlement, minimum lot sizes, minimum commissions, market impact and financing are not modelled.
+- This is a simulation on daily prices, not real broker execution. Settlement delays, market impact beyond the slippage estimate, dividend withholding tax and financing are not modelled; lots, minimum commissions and FX conversion cost are approximated as described in `cost_config.py`.
 - Days with missing data were not checked one by one for whether the market was actually closed; if the last day uses a carried-forward price, it does not represent a new closing price.
 - ES3 has many zero-return days in 2012–2017 (coarse quote precision); A35 traded thinly in the early years and has suspicious quotes. The A35 cleaning rule that uses next-day prices is off by default, and the suspicious quotes are kept as a data limitation.
 - The strategy structure and parameters were chosen after looking at historical results, so there is selection bias; even though the OOS dates are clearly separated, this must be stated explicitly.
 - **CPI overlay (09).** The economic prior is that after the COVID recovery the market started to react to CPI releases; the specific rule values (previous YoY ≥ 3%, 16-event window, hit rate ≥ 70%, 3-day hold, 100% of TQQQ into UVXY) were set after looking at the data, so the OOS result is **not** a clean out-of-sample test. It triggers only 9 times (none in IS), most of the gain comes from 2023, 2024 and the October 2026 release, and maximum drawdown is not reduced. The exit is executed at the closing price (live trading would need a closing-auction order) with no slippage. The row `no CPI overlay` in `final_metrics.csv` shows the strategy without it.
-- The ±1pt threshold reset moves cash between the two accounts and assumes a zero FX conversion cost in the baseline; in practice the transfers would incur conversion costs and settlement delays. Without the reset (`no rebalance` rows), the Singapore share drifts and is diluted by the US sleeve, so the total portfolio ends up close to pure V2.
+- The ±1pt threshold reset moves cash between the two accounts; the FX conversion cost comes from the cost scenario (10 bp in `base`), but settlement delays of the transfers are not modelled. Without the reset (`no rebalance` rows), the Singapore share drifts and is diluted by the US sleeve, so the total portfolio ends up close to pure V2.
 
 `report/contribution.md` is a template for the division of work; each member fills in their own row before submission.

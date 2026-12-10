@@ -6,6 +6,9 @@ import unittest
 import numpy as np
 import pandas as pd
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import os
+# These regression tests pin the original (legacy) cost model; tests/test_costs.py covers the broker model.
+os.environ['COST_SCENARIO'] = 'legacy'
 import portfolio_accounting as pa
 
 

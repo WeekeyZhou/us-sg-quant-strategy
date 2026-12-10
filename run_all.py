@@ -40,6 +40,8 @@ def report(view_only=False):
         ('Daily equity and positions since live tracking began', 'tables/final_live_daily_positions.csv'),
         ('Submission reference: historical IS / OOS metrics', 'tables/final_metrics.csv'),
     ]
+    if (ROOT / 'results' / 'tables' / 'final_cost_scenarios.csv').is_file():
+        files.append(('Final strategy under each cost scenario (cost_config.py)', 'tables/final_cost_scenarios.csv'))
     if (ROOT / 'results' / 'tables' / 'cpi_overlay_metrics.csv').is_file():
         files.append(('CPI overlay: with and without (the final strategy includes the overlay)', 'tables/cpi_overlay_metrics.csv'))
     for title, relative in files:
@@ -53,13 +55,16 @@ def report(view_only=False):
                 'results/signals/v2_weights_history.csv', 'results/signals/sti_weights_history.csv',
                 'results/tables/final_live_daily_positions.csv']:
         dates[rel] = read(ROOT / rel)[-1][0]
+    sys.path.insert(0, str(ROOT))
+    import cost_config
+    cost_name = cost_config.active_name()
     status = 'Existing snapshot only: not recalculated and may use outdated assumptions.' if view_only else 'Recalculated from local data using the current code.'
     latest = dates['results/tables/final_live_daily_positions.csv']
     text = f'''<!doctype html><html lang="en"><meta charset="utf-8"><title>FE5209 Daily rebalancing report</title>
 <style>body{{font:15px system-ui;margin:32px;color:#183047}}h1,h2{{color:#123e58}}div{{overflow:auto;max-height:620px}}table{{border-collapse:collapse;font-size:12px}}td,th{{padding:7px;border:1px solid #d4dee5;white-space:nowrap}}th{{background:#e5eff5;position:sticky;top:0}}.notice{{background:#fff0ce;padding:16px}}a{{color:#12668c}}</style>
 <h1>FE5209 Daily rebalancing and data</h1><p>Generated at (Singapore time): {datetime.now(ZoneInfo('Asia/Singapore')).isoformat(timespec='seconds')} · Ledger through {latest}</p>
 <p class="notice">{status} The data cutoff is not necessarily today. This ledger simulates a tracking window using historical prices; it contains no actual broker executions. The US and Singapore accounts are funded 90%/10% once, then operate independently. Missing source openings never execute; older prices are valuation marks only. Source quote dates and account statuses are reported. Missing sessions are not automatically certified as exchange holidays. Daily FX and adjusted prices remain modeling assumptions, not broker fills.</p>
-<p>Initial capital: USD 100,000, split once into USD 90,000 for US assets and the SGD equivalent of USD 10,000 for Singapore. Tracking starts on 2026-10-01 and is planned through 2026-10-20. Each sleeve rebalances only at its own valid source opening using an earlier signal; no later transfers restore 90/10. Local fees equal actual trade notional times the one-way asset rate. Singapore USD trade amounts use a prior FX reference for reporting; closing NAV uses available closing FX. Targets are within each sleeve, not fixed global percentages.</p>
+<p>Initial capital: USD 100,000, split once into USD 90,000 for US assets and the SGD equivalent of USD 10,000 for Singapore. Tracking starts on 2026-10-01 and is planned through 2026-10-20. Each sleeve rebalances only at its own valid source opening using an earlier signal; no later transfers restore 90/10. Costs follow the cost scenario '{cost_name}' in cost_config.py (broker commission, regulatory and exchange fees, slippage). Singapore USD trade amounts use a prior FX reference for reporting; closing NAV uses available closing FX. Targets are within each sleeve, not fixed global percentages.</p>
 <h2>Which figures to quote in the submission</h2>
 <p>Use the <strong>Submission reference: historical IS / OOS metrics</strong> table below, sourced directly from <a href="tables/final_metrics.csv">final_metrics.csv</a>. For final portfolio performance, select <strong>Final V2 + Singapore (initial 90/10; independent sleeves)</strong> and identify the IS, OOS, or OOS ex-2020 period. Use that same table for comparisons; its metrics use the shared account ledger, union valuation calendar, and transaction costs.</p>
 <p>02/03/05/06 standalone tables are research diagnostics with potentially different calendar, period slicing, cost, or turnover conventions. Do not mix their headline metrics with final portfolio figures. For the separate October account, quote the Live tracking summary and its actual cutoff; it is not historical OOS performance.</p>

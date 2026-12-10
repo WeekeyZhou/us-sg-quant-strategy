@@ -13,6 +13,8 @@ import json
 import numpy as np
 import pandas as pd
 
+import cost_config
+
 ROOT = Path(__file__).resolve().parent
 
 
@@ -46,6 +48,8 @@ class Market:
     opens: pd.DataFrame
     closes: pd.DataFrame
     fx: pd.Series  # local currency units per USD; USD sleeve uses ones
+    unit_opens: pd.DataFrame = None  # actual quoted opening price (for board-lot sizing); None = no lots
+    volumes: pd.DataFrame = None     # traded volume; only used to block trades on zero-volume days
 
 
 def _check_dates(frame, label):
@@ -69,7 +73,11 @@ def load_markets(csv_path=None):
     if len(raw_sg) and raw_sg.index[-1].date() >= now.date() and now.hour * 60 + now.minute < 17 * 60 + 30:
         raw_sg = raw_sg.iloc[:-1]
     sg_open, sg_close = pd.DataFrame(index=raw_sg.index), pd.DataFrame(index=raw_sg.index)
+    sg_unit, sg_volume = pd.DataFrame(index=raw_sg.index), pd.DataFrame(index=raw_sg.index)
     for ticker, prefix in [('ES3', ''), ('A35', 'bond_')]:
+        # ES3 and A35 have no share splits, so the source open is the real quoted price.
+        sg_unit[ticker] = raw_sg[prefix + 'open'].where(raw_sg[prefix + 'open'] > 0)
+        sg_volume[ticker] = raw_sg[prefix + 'volume'] if prefix + 'volume' in raw_sg else np.nan
         local_close = raw_sg[prefix + 'close']
         adj_close = raw_sg[prefix + 'adj_close']
         opening = raw_sg[prefix + 'open'] * adj_close / local_close
@@ -80,7 +88,9 @@ def load_markets(csv_path=None):
         fx = fx.combine_first(raw_us['Close']['SGD=X'])
     fx = fx.sort_index().where(lambda s: s > 0).dropna()
     _check_dates(fx, 'FX source')
-    sg = Market('Singapore', 'SGD', sg_open, sg_close, fx)
+    # US volumes are NOT attached: yfinance divides old volumes by later reverse-split
+    # factors (UVXY/TECS show 0 volume in 2012-2014), so a zero-volume rule would be wrong there.
+    sg = Market('Singapore', 'SGD', sg_open, sg_close, fx, sg_unit, sg_volume)
     return us, sg
 
 
@@ -126,6 +136,83 @@ def common_timeline(markets, start, end=None):
     return dates[(dates >= preceding[-1]) & (dates <= end)]
 
 
+def order_costs(scenario, currency, names, delta):
+    """Cost (local currency) of each order. `delta` = signed order value per ticker (+buy, -sell).
+
+    legacy : flat one-way bps per ticker (the original model).
+    broker : commission + regulatory/exchange fees (+GST) from cost_config, plus slippage bps.
+    """
+    delta = np.asarray(delta, float)
+    notional = np.abs(delta)
+    slip = notional * np.array([scenario['slippage_bps'][t] for t in names]) / 1e4
+    if scenario['model'] == 'legacy':
+        return slip
+    if currency == 'USD':
+        b = cost_config.US_BROKER
+        commission = b['per_share'] * notional / b['assumed_share_price']
+        # Minimum per order, capped at a % of a small order's value (np.clip returns the cap when cap < minimum).
+        commission = np.clip(commission, b['min_per_order'], b['max_pct_of_value'] * notional)
+        fees = commission + np.where(delta < 0, notional * cost_config.US_SEC_FEE_PER_MILLION / 1e6, 0.0)
+    else:
+        b = cost_config.SG_BROKER
+        commission = np.maximum(b['commission_rate'] * notional, b['min_commission'])
+        fees = (commission + b['exchange_fee_rate'] * notional) * (1 + b['gst'])
+    return np.where(notional > 0, fees + slip, 0.0)
+
+
+def plan_rebalance(value, current, target, cost_fn, band=0.0, unit_value=None, frozen=None):
+    """Orders that move `current` (local value per ticker) towards `target` weights.
+
+    value      : account value (cash + holdings) at the execution price.
+    band       : skip a ticker whose weight is within `band` of its target (full exits always trade).
+    unit_value : value of one tradable unit per ticker (e.g. one board lot); orders are rounded
+                 toward zero to whole units, except full exits.
+    frozen     : tickers that cannot trade today (e.g. zero volume).
+    Returns (delta, costs); cash after the trade is never negative.
+    """
+    current = np.asarray(current, float)
+    w = np.asarray(target, float)
+    cur_w = current / value if value > 0 else np.zeros_like(current)
+    exit_all = (w <= 1e-12) & (current > 0)
+    keep = (np.abs(w - cur_w) <= band) & ~exit_all
+    if frozen is not None:
+        keep |= np.asarray(frozen, bool)
+    unit = None if unit_value is None else np.asarray(unit_value, float)
+
+    def shape(raw):
+        d = np.where(keep, 0.0, raw)
+        if unit is not None:
+            ok = np.isfinite(unit) & (unit > 0)
+            d = np.where(ok, np.trunc(d / np.where(ok, unit, 1.0)) * np.where(ok, unit, 1.0), d)
+        return np.where(exit_all & ~keep, -current, d)
+
+    fee, cushion = 0.0, 1e-7 * max(value, 1.0)   # tiny cash cushion against rounding in the fee iteration
+    for _ in range(50):
+        delta = shape(w * (value - fee - cushion) - current)
+        costs = cost_fn(delta)
+        if abs(costs.sum() - fee) < 1e-12 * max(value, 1.0):
+            break
+        fee = float(costs.sum())
+    cash_after = lambda d, c: value - current.sum() - d.sum() - c.sum()
+    for _ in range(50):  # not enough cash (e.g. a skipped sell): scale buys down
+        cash = cash_after(delta, costs)
+        buys = delta > 0
+        if cash >= -1e-9 or not buys.any():
+            break
+        scale = max(0.0, 1.0 - (-cash) / delta[buys].sum() * 1.02)
+        raw = np.where(buys, delta * scale, delta)
+        delta = np.where(buys, shape(raw), delta)
+        costs = cost_fn(delta)
+    if cash_after(delta, costs) < -1e-9:
+        # Still short of cash (e.g. a transfer out of the sleeve while drift is inside the band):
+        # retry without the band, then without lots/frozen tickers, so the sleeve always stays funded.
+        if band > 0:
+            return plan_rebalance(value, current, target, cost_fn, 0.0, unit_value, frozen)
+        if unit_value is not None or frozen is not None:
+            return plan_rebalance(value, current, target, cost_fn, 0.0, None, None)
+    return delta, costs
+
+
 TRADE_COLUMNS = ['exec_date', 'signal_date', 'ticker', 'sleeve', 'side', 'shares',
                  'price_local', 'price_usd', 'currency', 'notional_local', 'notional_usd',
                  'cost_local', 'cost_usd', 'cost_bps', 'weight_before', 'weight_after',
@@ -144,7 +231,8 @@ class _SleeveRunner:
     notional. Used only for the CPI hedge exit; without it behaviour is unchanged.
     """
 
-    def __init__(self, market, weights, timeline, capital, rebalance, close_events=None):
+    def __init__(self, market, weights, timeline, capital, rebalance, close_events=None, costs=None):
+        self.scenario = cost_config.get(costs)
         if rebalance not in {'daily', 'on_change', 'buy_hold'}:
             raise ValueError('Unknown rebalance mode.')
         self.close_events = {pd.Timestamp(k): v for k, v in (close_events or {}).items()}
@@ -161,6 +249,7 @@ class _SleeveRunner:
         self.cash = capital * funding_fx
         self.qty = np.zeros(len(names))
         self.rates = np.array([ENGINE['ONE_WAY_BPS'][t] for t in names]) / 1e4
+        self.legacy = self.scenario['model'] == 'legacy'
         self.previous_executed = None
         closes = market.closes[names].where(lambda x: x > 0)
         self.marks = closes.reindex(closes.index.union(timeline)).sort_index().ffill().reindex(timeline)
@@ -189,6 +278,20 @@ class _SleeveRunner:
         """Local-currency account value at the source opening of d."""
         px = self._open_prices(d)
         return None if px is None else float(self.cash + (self.qty * px).sum())
+
+    def _rebalance(self, d, value, current, w, at_close=False):
+        """(delta, costs) for one rebalance; legacy keeps the original exact-fee solver."""
+        if self.legacy:
+            return ENGINE['rebalance_exact'](value, current, w, self.rates)
+        sc, m = self.scenario, self.market
+        unit = frozen = None
+        if not at_close and m.currency == 'SGD':
+            if sc['sg_lots'] and m.unit_opens is not None and d in m.unit_opens.index:
+                unit = cost_config.SG_BROKER['lot_size'] * m.unit_opens.loc[d, self.names].to_numpy(float)
+            if sc['sg_block_zero_volume'] and m.volumes is not None and d in m.volumes.index:
+                frozen = (m.volumes.loc[d, self.names].to_numpy(float) <= 0)
+        cost_fn = lambda delta: order_costs(sc, m.currency, self.names, delta)
+        return plan_rebalance(value, current, w, cost_fn, sc['rebalance_band'], unit, frozen)
 
     def step(self, i, d, cash_adjust=0.0):
         market, names, weights = self.market, self.names, self.weights
@@ -222,7 +325,7 @@ class _SleeveRunner:
                     self.cash += cash_adjust  # cross-sleeve transfer, settled before rebalancing
                     current = self.qty * px
                     value = self.cash + current.sum()
-                    delta, costs = ENGINE['rebalance_exact'](value, current, w, self.rates)
+                    delta, costs = self._rebalance(d, value, current, w)
                     target = current + delta
                     self.qty = target / px
                     self.cash = float(value - target.sum() - costs.sum())
@@ -234,7 +337,7 @@ class _SleeveRunner:
                             sleeve=market.name, side='BUY' if delta[j] > 0 else 'SELL',
                             shares=abs(delta[j]) / px[j], price_local=px[j], price_usd=px[j] / ref_fx,
                             currency=market.currency, notional_local=abs(delta[j]), notional_usd=abs(delta[j]) / ref_fx,
-                            cost_local=costs[j], cost_usd=costs[j] / ref_fx, cost_bps=self.rates[j] * 1e4,
+                            cost_local=costs[j], cost_usd=costs[j] / ref_fx, cost_bps=costs[j] / abs(delta[j]) * 1e4,
                             weight_before=current[j] / value, weight_after=w[j], fx_reference=ref_fx,
                             fx_reference_date=ref_date, execution_quote_date=d,
                             note='SGD trade; USD amounts use prior FX for reporting only' if market.currency=='SGD' else ''))
@@ -260,7 +363,7 @@ class _SleeveRunner:
                 ref_date, ref_fx = _asof(market.fx, d, strict=True)
                 current = self.qty * cpx
                 value = self.cash + current.sum()
-                delta, costs = ENGINE['rebalance_exact'](value, current, event_w, self.rates)
+                delta, costs = self._rebalance(d, value, current, event_w, at_close=True)
                 target = current + delta
                 self.qty = target / cpx
                 self.cash = max(float(value - target.sum() - costs.sum()), 0.0)
@@ -269,7 +372,7 @@ class _SleeveRunner:
                         sleeve=market.name, side='BUY' if delta[j] > 0 else 'SELL',
                         shares=abs(delta[j]) / cpx[j], price_local=cpx[j], price_usd=cpx[j] / ref_fx,
                         currency=market.currency, notional_local=abs(delta[j]), notional_usd=abs(delta[j]) / ref_fx,
-                        cost_local=costs[j], cost_usd=costs[j] / ref_fx, cost_bps=self.rates[j] * 1e4,
+                        cost_local=costs[j], cost_usd=costs[j] / ref_fx, cost_bps=costs[j] / abs(delta[j]) * 1e4,
                         weight_before=current[j] / value, weight_after=event_w[j], fx_reference=ref_fx,
                         fx_reference_date=ref_date, execution_quote_date=d,
                         note='CPI hedge exit at source closing price'))
@@ -301,14 +404,14 @@ class _SleeveRunner:
                 'capital': self.capital, 'funding_fx': self.funding_fx, 'funding_fx_date': self.funding_fx_date}
 
 
-def run_sleeve(market, weights, timeline, capital, rebalance='daily', close_events=None):
+def run_sleeve(market, weights, timeline, capital, rebalance='daily', close_events=None, costs=None):
     """Self-financing local-currency ledger; only genuine source openings can trade.
 
     A missing opening blocks sleeve rebalancing for that date. Latest prior target
     replaces any older unexecuted target. A single sleeve never transfers cash;
     cross-sleeve transfers exist only inside run_portfolio(rebalance_band=...).
     """
-    runner = _SleeveRunner(market, weights, timeline, capital, rebalance, close_events)
+    runner = _SleeveRunner(market, weights, timeline, capital, rebalance, close_events, costs)
     for i, d in enumerate(timeline):
         runner.step(i, d)
     return runner.result()
@@ -363,7 +466,7 @@ def combine_results(us, sg, capital, transfers=None, band=None):
 
 def run_portfolio(us, sg, us_weights, sg_weights, start, end=None, capital=100000.0,
                   initial_sg_share=INITIAL_SG_SHARE, rebalance='daily',
-                  rebalance_band=None, fx_bps=0.0, us_close_events=None):
+                  rebalance_band=None, fx_bps=None, us_close_events=None, costs=None):
     """Two independent sleeves, funded initial_sg_share / (1 - initial_sg_share).
 
     rebalance_band=None : no cross-sleeve transfer ever (sleeve shares drift).
@@ -372,19 +475,24 @@ def run_portfolio(us, sg, us_weights, sg_weights, start, end=None, capital=10000
         sleeves have a valid opening and a known signal, the SG account is reset to
         initial_sg_share of total opening value (cash moved between the accounts,
         converted at the prior FX reference), then each sleeve rebalances to its own
-        targets. fx_bps is a one-way conversion cost on the amount moved.
+        targets. fx_bps is a one-way conversion cost on the amount moved (None = the cost
+        scenario's fx_bps; it is also charged once on the initial SGD funding).
+    costs: cost scenario name from cost_config (None = COST_SCENARIO / default).
     """
     if not 0 < initial_sg_share < 1:
         raise ValueError('Both initial sleeve shares must be positive.')
     if rebalance_band is not None and rebalance_band <= 0:
         raise ValueError('rebalance_band must be positive or None.')
     timeline = common_timeline((us,sg),start,end)
+    if fx_bps is None:
+        fx_bps = cost_config.get(costs)['fx_bps']
+    sg_capital = capital * initial_sg_share * (1 - fx_bps / 1e4)   # initial USD->SGD conversion cost
     if rebalance_band is None:
-        u = run_sleeve(us,us_weights,timeline,capital*(1-initial_sg_share),rebalance,us_close_events)
-        s = run_sleeve(sg,sg_weights,timeline,capital*initial_sg_share,rebalance)
+        u = run_sleeve(us,us_weights,timeline,capital*(1-initial_sg_share),rebalance,us_close_events,costs)
+        s = run_sleeve(sg,sg_weights,timeline,sg_capital,rebalance,costs=costs)
         return combine_results(u,s,capital)
-    ru = _SleeveRunner(us, us_weights, timeline, capital*(1-initial_sg_share), rebalance, us_close_events)
-    rs = _SleeveRunner(sg, sg_weights, timeline, capital*initial_sg_share, rebalance)
+    ru = _SleeveRunner(us, us_weights, timeline, capital*(1-initial_sg_share), rebalance, us_close_events, costs)
+    rs = _SleeveRunner(sg, sg_weights, timeline, sg_capital, rebalance, costs=costs)
     pending, flag_date, flag_share, transfers = False, None, np.nan, []
     for i, d in enumerate(timeline):
         adj_u = adj_s = 0.0
